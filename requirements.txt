@@ -1,0 +1,21 @@
+# Django and REST Framework
+Django>=5.0,<6.0
+djangorestframework>=3.14,<4.0
+django-cors-headers>=4.3,<5.0
+
+# HTTP client
+requests>=2.31,<3.0
+
+# Environment variables
+python-dotenv>=1.0,<2.0
+
+# Production server
+gunicorn>=21.0,<23.0
+whitenoise>=6.6,<7.0
+
+# Database (optional - for PostgreSQL in production)
+dj-database-url>=2.1,<3.0
+psycopg2-binary>=2.9,<3.0
+
+# Redis cache (optional)
+# django-redis>=5.4,<6.0
