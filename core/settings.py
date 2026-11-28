@@ -140,14 +140,18 @@ REST_FRAMEWORK = {
 }
 
 # CORS settings
-CORS_ALLOWED_ORIGINS = [
-    origin.strip()
-    for origin in os.getenv(
-        'CORS_ALLOWED_ORIGINS', 
-        'http://localhost:5173,http://localhost:5174,http://localhost:3000'
-    ).split(',')
-    if origin.strip()
-]
+_cors_origins = os.getenv('CORS_ALLOWED_ORIGINS', 'http://localhost:5173,http://localhost:5174,http://localhost:3000')
+
+if _cors_origins == '*':
+    CORS_ALLOW_ALL_ORIGINS = True
+    CORS_ALLOWED_ORIGINS = []
+else:
+    CORS_ALLOW_ALL_ORIGINS = False
+    CORS_ALLOWED_ORIGINS = [
+        origin.strip()
+        for origin in _cors_origins.split(',')
+        if origin.strip()
+    ]
 
 # Allow all origins in development
 if DEBUG:
