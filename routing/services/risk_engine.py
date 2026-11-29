@@ -358,3 +358,49 @@ def assess_route_checkpoints(
 ) -> List[CheckpointRiskResult]:
     """Convenience function to assess all checkpoints on a route."""
     return get_risk_engine().assess_route_checkpoints(checkpoints, load_weight_lbs)
+
+
+def compute_corridor_forecast_risks(
+    corridor_forecast: dict,
+    load_weight_lbs: int,
+) -> dict:
+    """
+    Compute risk levels for all points in a corridor forecast matrix.
+    
+    Modifies the forecast points in-place to add risk_level and risk_level_numeric.
+    
+    Args:
+        corridor_forecast: CorridorForecastMatrix dict with 'points' list
+        load_weight_lbs: Load weight for load rule calculations
+        
+    Returns:
+        Modified corridor_forecast with risk levels computed
+    """
+    engine = get_risk_engine()
+    
+    for point in corridor_forecast.get("points", []):
+        # Build weather dict for risk assessment
+        weather = {
+            "wind_mph": point.get("wind_mph", 0),
+            "rain_in_per_hr": point.get("rain_in_per_hr", 0),
+            "snow_in_per_hr": point.get("snow_in_per_hr", 0),
+        }
+        
+        # Classify hazards
+        wind_class = engine.classify_wind(weather["wind_mph"])
+        rain_class = engine.classify_rain(weather["rain_in_per_hr"])
+        snow_class = engine.classify_snow(weather["snow_in_per_hr"])
+        
+        # Get base risk
+        base_risk = max(wind_class.risk_level, rain_class.risk_level, snow_class.risk_level)
+        
+        # Apply load rules
+        final_risk, _, _ = engine.apply_load_rules(
+            weather["wind_mph"], load_weight_lbs, base_risk
+        )
+        
+        # Update point with risk info
+        point["risk_level"] = final_risk.to_string()
+        point["risk_level_numeric"] = int(final_risk)
+    
+    return corridor_forecast

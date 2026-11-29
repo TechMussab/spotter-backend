@@ -385,3 +385,168 @@ def get_weather_for_checkpoints(checkpoints: List[dict]) -> List[CheckpointWeath
     for warning in warnings:
         logger.warning(warning)
     return results
+
+
+class CorridorHourForecast(TypedDict):
+    """Weather data for a single point at a single hour offset."""
+    lat: float
+    lon: float
+    mile_marker: float
+    hour_offset: int
+    forecast_time: str
+    wind_mph: float
+    rain_in_per_hr: float
+    snow_in_per_hr: float
+    temperature_f: float
+    risk_level: str  # Will be computed by risk engine
+    risk_level_numeric: int
+
+
+class CorridorForecastMatrix(TypedDict):
+    """48-hour forecast matrix for the entire corridor."""
+    departure_time: str
+    num_points: int
+    num_hours: int
+    points: List[CorridorHourForecast]  # Flattened: num_points * num_hours entries
+
+
+def get_corridor_forecast_matrix(
+    corridor_points: List[dict],
+    departure_time: datetime,
+    num_hours: int = 49,  # 0-48 inclusive
+) -> CorridorForecastMatrix:
+    """
+    Fetch 48-hour forecast matrix for corridor points.
+    
+    This provides weather data for every hour (0-48) at each sampled
+    corridor point, enabling the frontend to scrub through time without
+    additional API calls.
+    
+    Args:
+        corridor_points: List of dicts with lat, lon, cumulative_miles
+        departure_time: Trip departure time
+        num_hours: Number of hours to forecast (default 49 for 0-48 inclusive)
+        
+    Returns:
+        CorridorForecastMatrix with flattened point data
+    """
+    service = get_weather_service()
+    
+    # Limit corridor points to avoid excessive API calls
+    # Sample every Nth point if too many
+    max_points = 20  # Balance between detail and API load
+    if len(corridor_points) > max_points:
+        step = len(corridor_points) // max_points
+        sampled_points = corridor_points[::step]
+        # Always include last point
+        if corridor_points[-1] not in sampled_points:
+            sampled_points.append(corridor_points[-1])
+    else:
+        sampled_points = corridor_points
+    
+    # Calculate date range needed (departure to departure + 48 hours)
+    start_date = departure_time.strftime("%Y-%m-%d")
+    end_date = (departure_time + timedelta(hours=num_hours + 24)).strftime("%Y-%m-%d")
+    
+    all_points: List[CorridorHourForecast] = []
+    
+    for point in sampled_points:
+        lat = point["lat"]
+        lon = point["lon"]
+        mile_marker = point.get("cumulative_miles", 0.0)
+        
+        try:
+            # Fetch full forecast range for this location
+            forecast_data = service._fetch_forecast(lat, lon, start_date, end_date)
+            hourly = forecast_data.get("hourly", {})
+            
+            times = hourly.get("time", [])
+            winds = hourly.get("wind_speed_10m", [])
+            rain = hourly.get("rain", [])
+            snow = hourly.get("snowfall", [])
+            temps = hourly.get("temperature_2m", [])
+            
+            # Build lookup dict for quick time matching
+            weather_by_hour: dict = {}
+            for i, time_str in enumerate(times):
+                try:
+                    forecast_dt = datetime.fromisoformat(time_str)
+                    weather_by_hour[forecast_dt] = {
+                        "wind_mph": float(winds[i]) if winds[i] is not None else 0.0,
+                        "rain_in_per_hr": float(rain[i]) if rain[i] is not None else 0.0,
+                        "snow_in_per_hr": float(snow[i]) if snow[i] is not None else 0.0,
+                        "temperature_f": float(temps[i]) if temps[i] is not None else 70.0,
+                        "forecast_time": time_str,
+                    }
+                except (ValueError, TypeError, IndexError):
+                    continue
+            
+            # Generate data for each hour offset (0-48)
+            for hour_offset in range(num_hours):
+                target_time = departure_time + timedelta(hours=hour_offset)
+                
+                # Find closest available forecast hour
+                closest_weather = None
+                min_diff = float("inf")
+                
+                for forecast_dt, weather in weather_by_hour.items():
+                    diff = abs((forecast_dt - target_time).total_seconds())
+                    if diff < min_diff:
+                        min_diff = diff
+                        closest_weather = weather
+                
+                if closest_weather:
+                    all_points.append({
+                        "lat": lat,
+                        "lon": lon,
+                        "mile_marker": round(mile_marker, 1),
+                        "hour_offset": hour_offset,
+                        "forecast_time": target_time.isoformat(),
+                        "wind_mph": round(closest_weather["wind_mph"], 1),
+                        "rain_in_per_hr": round(closest_weather["rain_in_per_hr"], 2),
+                        "snow_in_per_hr": round(closest_weather["snow_in_per_hr"], 2),
+                        "temperature_f": round(closest_weather["temperature_f"], 1),
+                        "risk_level": "Low",  # Will be computed later
+                        "risk_level_numeric": 0,
+                    })
+                else:
+                    # Default weather if no data
+                    all_points.append({
+                        "lat": lat,
+                        "lon": lon,
+                        "mile_marker": round(mile_marker, 1),
+                        "hour_offset": hour_offset,
+                        "forecast_time": target_time.isoformat(),
+                        "wind_mph": 0.0,
+                        "rain_in_per_hr": 0.0,
+                        "snow_in_per_hr": 0.0,
+                        "temperature_f": 70.0,
+                        "risk_level": "Low",
+                        "risk_level_numeric": 0,
+                    })
+                    
+        except (WeatherError, WeatherServiceUnavailable) as e:
+            logger.warning(f"Failed to fetch corridor forecast for ({lat}, {lon}): {e}")
+            # Add default data for all hours at this point
+            for hour_offset in range(num_hours):
+                target_time = departure_time + timedelta(hours=hour_offset)
+                all_points.append({
+                    "lat": lat,
+                    "lon": lon,
+                    "mile_marker": round(mile_marker, 1),
+                    "hour_offset": hour_offset,
+                    "forecast_time": target_time.isoformat(),
+                    "wind_mph": 0.0,
+                    "rain_in_per_hr": 0.0,
+                    "snow_in_per_hr": 0.0,
+                    "temperature_f": 70.0,
+                    "risk_level": "Low",
+                    "risk_level_numeric": 0,
+                })
+    
+    return {
+        "departure_time": departure_time.isoformat(),
+        "num_points": len(sampled_points),
+        "num_hours": num_hours,
+        "points": all_points,
+    }

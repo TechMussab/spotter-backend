@@ -14,8 +14,8 @@ from .serializers import RoutePreviewRequestSerializer
 from .services.geocoding import geocode, GeocodingError, GeocodingServiceUnavailable
 from .services.routing_engine import get_routes, RoutingError, RoutingServiceUnavailable
 from .services.checkpoints import sample_checkpoints
-from .services.weather_service import get_weather_service, WeatherError, WeatherServiceUnavailable
-from .services.risk_engine import assess_route_checkpoints
+from .services.weather_service import get_weather_service, get_corridor_forecast_matrix, WeatherError, WeatherServiceUnavailable
+from .services.risk_engine import assess_route_checkpoints, compute_corridor_forecast_risks
 from .services.route_scorer import score_route
 from .services.recommender import rank_routes
 
@@ -345,6 +345,41 @@ def route_analyze(request):
     # Deduplicate warnings
     unique_warnings = list(dict.fromkeys(global_warnings))
     
+    # Generate corridor forecast matrix (48-hour weather for the recommended route)
+    # This enables the frontend's time slider to show weather changes without additional API calls
+    corridor_forecast = None
+    recommended_route = next(
+        (r for r in routes if r["id"] == recommendation["recommended_route_id"]),
+        routes[0] if routes else None
+    )
+    
+    if recommended_route and recommended_route.get("checkpoints"):
+        try:
+            # Use the recommended route's checkpoints as corridor sample points
+            corridor_points = [
+                {
+                    "lat": cp["lat"],
+                    "lon": cp["lon"],
+                    "cumulative_miles": cp.get("cumulative_miles", 0),
+                }
+                for cp in recommended_route["checkpoints"]
+            ]
+            
+            corridor_forecast = get_corridor_forecast_matrix(
+                corridor_points=corridor_points,
+                departure_time=departure_datetime,
+                num_hours=49,  # 0-48 inclusive
+            )
+            
+            # Compute risk levels for all corridor forecast points
+            corridor_forecast = compute_corridor_forecast_risks(
+                corridor_forecast,
+                load_weight_lbs,
+            )
+        except Exception as e:
+            logger.warning(f"Failed to generate corridor forecast: {e}")
+            # Corridor forecast is optional - continue without it
+    
     # Build response
     response_data = {
         "origin": {
@@ -366,6 +401,7 @@ def route_analyze(request):
         "recommended_route_id": recommendation["recommended_route_id"],
         "recommendation_summary": recommendation["recommendation_summary"],
         "has_safe_route": recommendation["has_safe_route"],
+        "corridor_forecast": corridor_forecast,
         "warnings": unique_warnings,
         "generated_at": timezone.now().isoformat(),
     }
