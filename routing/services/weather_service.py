@@ -5,6 +5,7 @@ Fetches forecast data for checkpoint coordinates and ETAs with retry logic.
 
 import time
 import requests
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
 from typing import TypedDict, List, Optional
 from django.core.cache import cache
@@ -173,6 +174,85 @@ class WeatherService:
         cache.set(cache_key, data, self.CACHE_TIMEOUT)
         return data
     
+    BATCH_SIZE = 50  # locations per Open-Meteo request
+    BATCH_WORKERS = 6  # parallel requests
+
+    def fetch_forecast_batch(
+        self,
+        points: List[tuple],
+        start_date: str,
+        end_date: str,
+    ) -> dict:
+        """
+        Fetch hourly forecasts (UTC) for many locations using few requests.
+
+        Open-Meteo accepts comma-separated coordinates and returns one result
+        per location, so N cells cost ceil(N / BATCH_SIZE) requests instead
+        of N. Chunks run in parallel; results are cached per location.
+
+        Args:
+            points: list of (lat, lon) tuples
+            start_date / end_date: YYYY-MM-DD
+
+        Returns:
+            dict mapping (lat, lon) -> Open-Meteo response with "hourly".
+            Locations whose chunk failed are omitted.
+        """
+        results: dict = {}
+        missing: List[tuple] = []
+
+        for lat, lon in points:
+            cache_key = self._get_cache_key(lat, lon, f"utc_{start_date}_{end_date}")
+            cached = cache.get(cache_key)
+            if cached is not None:
+                results[(lat, lon)] = cached
+            else:
+                missing.append((lat, lon))
+
+        if not missing:
+            return results
+
+        chunks = [
+            missing[i:i + self.BATCH_SIZE]
+            for i in range(0, len(missing), self.BATCH_SIZE)
+        ]
+
+        def fetch_chunk(chunk: List[tuple]) -> List[tuple]:
+            params = {
+                "latitude": ",".join(str(lat) for lat, _ in chunk),
+                "longitude": ",".join(str(lon) for _, lon in chunk),
+                "hourly": ["wind_speed_10m", "rain", "snowfall"],
+                "wind_speed_unit": "mph",
+                "precipitation_unit": "inch",
+                "timezone": "UTC",
+                "start_date": start_date,
+                "end_date": end_date,
+            }
+            data = self._make_request(params)
+            # One location returns a dict, several return a list
+            items = data if isinstance(data, list) else [data]
+            if len(items) != len(chunk):
+                raise WeatherError("Open-Meteo batch response size mismatch")
+            return list(zip(chunk, items))
+
+        with ThreadPoolExecutor(max_workers=self.BATCH_WORKERS) as executor:
+            futures = [executor.submit(fetch_chunk, chunk) for chunk in chunks]
+            for future in futures:
+                try:
+                    for point, item in future.result():
+                        if "hourly" not in item:
+                            continue
+                        results[point] = item
+                        cache.set(
+                            self._get_cache_key(point[0], point[1], f"utc_{start_date}_{end_date}"),
+                            item,
+                            self.CACHE_TIMEOUT,
+                        )
+                except (WeatherError, WeatherServiceUnavailable) as e:
+                    logger.warning(f"Heatmap weather batch failed: {e}")
+
+        return results
+
     def _find_closest_forecast(
         self,
         hourly_data: dict,

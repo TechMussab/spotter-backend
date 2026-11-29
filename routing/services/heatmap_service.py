@@ -239,89 +239,67 @@ def build_heatmap(
     # Get weather service and risk engine
     weather_service = get_weather_service()
     risk_engine = get_risk_engine()
-    
-    # Calculate date range for weather fetch
-    start_date = departure_time.strftime("%Y-%m-%d")
-    end_date = (departure_time + timedelta(hours=HEATMAP_HOURS + 24)).strftime("%Y-%m-%d")
-    
+
+    # Hourly data is requested in UTC starting at midnight of the departure date,
+    # so hour N of the response is start_midnight + N hours.
+    departure_utc = departure_time.astimezone(timezone.utc)
+    start_midnight = departure_utc.replace(hour=0, minute=0, second=0, microsecond=0)
+    start_date = start_midnight.strftime("%Y-%m-%d")
+    end_date = (departure_utc + timedelta(hours=HEATMAP_HOURS + 24)).strftime("%Y-%m-%d")
+    base_index = int(round((departure_utc - start_midnight).total_seconds() / 3600))
+
+    # One batched, parallel fetch for every cell instead of one request per cell
+    forecasts = weather_service.fetch_forecast_batch(
+        [(c.lat, c.lon) for c in grid.cells], start_date, end_date
+    )
+
+    def value_at(series: list, index: int) -> float:
+        """Series value at index, clamped to the available range; None -> 0."""
+        if not series:
+            return 0.0
+        value = series[min(max(index, 0), len(series) - 1)]
+        return float(value) if value is not None else 0.0
+
     cells: List[HeatCell] = []
-    
+
     for center in grid.cells:
-        # Initialize arrays for 49 hours
-        risk_levels: List[int] = []
-        wind_values: List[float] = []
-        rain_values: List[float] = []
-        snow_values: List[float] = []
-        
-        try:
-            # Fetch weather for this cell
-            forecast_data = weather_service._fetch_forecast(
-                center.lat, center.lon, start_date, end_date
-            )
-            hourly = forecast_data.get("hourly", {})
-            
-            times = hourly.get("time", [])
+        forecast = forecasts.get((center.lat, center.lon))
+
+        if forecast is None:
+            logger.warning(f"No weather for cell ({center.lat}, {center.lon}); defaulting to Low")
+            risk_levels = [1] * (HEATMAP_HOURS + 1)
+            wind_values = [0.0] * (HEATMAP_HOURS + 1)
+            rain_values = [0.0] * (HEATMAP_HOURS + 1)
+            snow_values = [0.0] * (HEATMAP_HOURS + 1)
+        else:
+            hourly = forecast.get("hourly", {})
             winds = hourly.get("wind_speed_10m", [])
-            rain = hourly.get("rain", [])
-            snow = hourly.get("snowfall", [])
-            
-            # Build lookup dict
-            weather_by_hour: Dict[datetime, dict] = {}
-            for i, time_str in enumerate(times):
-                try:
-                    forecast_dt = datetime.fromisoformat(time_str)
-                    if forecast_dt.tzinfo is None:
-                        forecast_dt = forecast_dt.replace(tzinfo=timezone.utc)
-                    weather_by_hour[forecast_dt] = {
-                        "wind_mph": float(winds[i]) if i < len(winds) and winds[i] is not None else 0.0,
-                        "rain_in_hr": float(rain[i]) if i < len(rain) and rain[i] is not None else 0.0,
-                        "snow_in_hr": float(snow[i]) if i < len(snow) and snow[i] is not None else 0.0,
-                    }
-                except (ValueError, TypeError, IndexError):
-                    continue
-            
-            # Get weather for each hour offset (0-48)
+            rains = hourly.get("rain", [])
+            snows = hourly.get("snowfall", [])
+
+            risk_levels = []
+            wind_values = []
+            rain_values = []
+            snow_values = []
+
             for hour_offset in range(HEATMAP_HOURS + 1):
-                target_time = departure_time + timedelta(hours=hour_offset)
-                
-                # Find closest forecast
-                closest_weather = None
-                min_diff = float("inf")
-                
-                for forecast_dt, weather in weather_by_hour.items():
-                    diff = abs((forecast_dt - target_time).total_seconds())
-                    if diff < min_diff:
-                        min_diff = diff
-                        closest_weather = weather
-                
-                if closest_weather:
-                    wind = closest_weather["wind_mph"]
-                    rain_val = closest_weather["rain_in_hr"]
-                    snow_val = closest_weather["snow_in_hr"]
-                else:
-                    wind, rain_val, snow_val = 0.0, 0.0, 0.0
-                
-                # Calculate risk level
+                idx = base_index + hour_offset
+                wind = value_at(winds, idx)
+                rain_val = value_at(rains, idx)
+                snow_val = value_at(snows, idx)
+
                 wind_class = risk_engine.classify_wind(wind)
                 rain_class = risk_engine.classify_rain(rain_val)
                 snow_class = risk_engine.classify_snow(snow_val)
-                
+
                 base_risk = max(wind_class.risk_level, rain_class.risk_level, snow_class.risk_level)
                 final_risk, _, _ = risk_engine.apply_load_rules(wind, load_weight_lbs, base_risk)
-                
+
                 risk_levels.append(int(final_risk))
                 wind_values.append(round(wind))
                 rain_values.append(round(rain_val, 2))
                 snow_values.append(round(snow_val, 1))
-                
-        except (WeatherError, WeatherServiceUnavailable) as e:
-            logger.warning(f"Weather fetch failed for cell ({center.lat}, {center.lon}): {e}")
-            # Default values for all 49 hours
-            risk_levels = [1] * (HEATMAP_HOURS + 1)  # Low risk
-            wind_values = [0.0] * (HEATMAP_HOURS + 1)
-            rain_values = [0.0] * (HEATMAP_HOURS + 1)
-            snow_values = [0.0] * (HEATMAP_HOURS + 1)
-        
+
         cells.append({
             "lat": center.lat,
             "lng": center.lon,
@@ -330,7 +308,7 @@ def build_heatmap(
             "rain_in_hr": rain_values,
             "snow_in_hr": snow_values,
         })
-    
+
     return {
         "start_time": departure_time.isoformat(),
         "hours": HEATMAP_HOURS,
