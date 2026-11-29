@@ -471,6 +471,10 @@ def get_corridor_forecast_matrix(
             for i, time_str in enumerate(times):
                 try:
                     forecast_dt = datetime.fromisoformat(time_str)
+                    # Make timezone-aware if not already (assume UTC for Open-Meteo)
+                    if forecast_dt.tzinfo is None:
+                        from datetime import timezone as tz
+                        forecast_dt = forecast_dt.replace(tzinfo=tz.utc)
                     weather_by_hour[forecast_dt] = {
                         "wind_mph": float(winds[i]) if winds[i] is not None else 0.0,
                         "rain_in_per_hr": float(rain[i]) if rain[i] is not None else 0.0,
@@ -484,6 +488,10 @@ def get_corridor_forecast_matrix(
             # Generate data for each hour offset (0-48)
             for hour_offset in range(num_hours):
                 target_time = departure_time + timedelta(hours=hour_offset)
+                # Ensure target_time is timezone-aware
+                if target_time.tzinfo is None:
+                    from datetime import timezone as tz
+                    target_time = target_time.replace(tzinfo=tz.utc)
                 
                 # Find closest available forecast hour
                 closest_weather = None
