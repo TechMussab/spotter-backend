@@ -10,6 +10,7 @@ Based on the reference implementation approach:
 
 import math
 import logging
+from bisect import bisect_right
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import List, TypedDict, Tuple, Set, Dict
@@ -106,6 +107,40 @@ def point_at_fraction(coords: List[List[float]], fraction: float) -> GeoPoint:
     return GeoPoint(coords[-1][1], coords[-1][0])
 
 
+def sample_points_along(coords: List[List[float]], count: int) -> List[GeoPoint]:
+    """
+    Evenly spaced points (count + 1, including both ends) along a polyline.
+
+    Measures the polyline once and binary-searches each target distance,
+    instead of re-measuring the whole line for every point.
+    """
+    if not coords:
+        return []
+    if len(coords) < 2:
+        return [GeoPoint(coords[0][1], coords[0][0])] * (count + 1)
+
+    cumulative = [0.0]
+    for i in range(len(coords) - 1):
+        cumulative.append(cumulative[-1] + distance_miles(
+            GeoPoint(coords[i][1], coords[i][0]),
+            GeoPoint(coords[i + 1][1], coords[i + 1][0]),
+        ))
+    total = cumulative[-1]
+
+    points: List[GeoPoint] = []
+    for i in range(count + 1):
+        target = total * i / count
+        seg = min(max(bisect_right(cumulative, target) - 1, 0), len(coords) - 2)
+        seg_len = cumulative[seg + 1] - cumulative[seg]
+        frac = (target - cumulative[seg]) / seg_len if seg_len > 0 else 0.0
+        frac = min(max(frac, 0.0), 1.0)
+        points.append(GeoPoint(
+            coords[seg][1] + (coords[seg + 1][1] - coords[seg][1]) * frac,
+            coords[seg][0] + (coords[seg + 1][0] - coords[seg][0]) * frac,
+        ))
+    return points
+
+
 def build_corridor_grid(routes: List[dict]) -> CorridorGrid:
     """
     Build a grid of cells covering the corridor around all routes.
@@ -124,9 +159,7 @@ def build_corridor_grid(routes: List[dict]) -> CorridorGrid:
         
         # Sample every ANCHOR_SPACING_MILES
         num_anchors = max(2, int(total_miles / ANCHOR_SPACING_MILES))
-        for i in range(num_anchors + 1):
-            fraction = i / num_anchors
-            anchors.append(point_at_fraction(coords, fraction))
+        anchors.extend(sample_points_along(coords, num_anchors))
     
     if not anchors:
         return CorridorGrid(0.2, [])

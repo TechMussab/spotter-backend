@@ -6,7 +6,7 @@ Fetches forecast data for checkpoint coordinates and ETAs with retry logic.
 import time
 import requests
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone as dt_timezone
 from typing import TypedDict, List, Optional
 from django.core.cache import cache
 import hashlib
@@ -198,19 +198,29 @@ class WeatherService:
             dict mapping (lat, lon) -> Open-Meteo response with "hourly".
             Locations whose chunk failed are omitted.
         """
-        results: dict = {}
-        missing: List[tuple] = []
+        tag = f"utc2_{start_date}_{end_date}"
 
-        for lat, lon in points:
-            cache_key = self._get_cache_key(lat, lon, f"utc_{start_date}_{end_date}")
-            cached = cache.get(cache_key)
+        # Round to 0.01 deg (~1 km, finer than the forecast grid) so nearby
+        # points share one request and one cache entry.
+        def snap(point: tuple) -> tuple:
+            return (round(point[0], 2), round(point[1], 2))
+
+        snapped_data: dict = {}
+        missing: List[tuple] = []
+        for key in dict.fromkeys(snap(p) for p in points):
+            cached = cache.get(self._get_cache_key(key[0], key[1], tag))
             if cached is not None:
-                results[(lat, lon)] = cached
+                snapped_data[key] = cached
             else:
-                missing.append((lat, lon))
+                missing.append(key)
+
+        def result_for(points_in: List[tuple]) -> dict:
+            return {p: snapped_data[snap(p)] for p in points_in if snap(p) in snapped_data}
 
         if not missing:
-            return results
+            return result_for(points)
+
+        results = snapped_data  # filled in below, mapped back to input points at the end
 
         chunks = [
             missing[i:i + self.BATCH_SIZE]
@@ -221,7 +231,8 @@ class WeatherService:
             params = {
                 "latitude": ",".join(str(lat) for lat, _ in chunk),
                 "longitude": ",".join(str(lon) for _, lon in chunk),
-                "hourly": ["wind_speed_10m", "rain", "snowfall"],
+                "hourly": ["temperature_2m", "wind_speed_10m", "rain", "snowfall"],
+                "temperature_unit": "fahrenheit",
                 "wind_speed_unit": "mph",
                 "precipitation_unit": "inch",
                 "timezone": "UTC",
@@ -244,14 +255,14 @@ class WeatherService:
                             continue
                         results[point] = item
                         cache.set(
-                            self._get_cache_key(point[0], point[1], f"utc_{start_date}_{end_date}"),
+                            self._get_cache_key(point[0], point[1], tag),
                             item,
                             self.CACHE_TIMEOUT,
                         )
                 except (WeatherError, WeatherServiceUnavailable) as e:
-                    logger.warning(f"Heatmap weather batch failed: {e}")
+                    logger.warning(f"Weather batch failed: {e}")
 
-        return results
+        return result_for(points)
 
     def _find_closest_forecast(
         self,
@@ -338,69 +349,103 @@ class WeatherService:
     ) -> tuple[List[CheckpointWeather], List[str]]:
         """
         Fetch weather data for a list of checkpoints.
-        
+
+        All checkpoints are fetched with batched requests (see
+        fetch_forecast_batch), and each checkpoint's ETA is matched to an hourly
+        slot by direct index.
+
         Args:
             checkpoints: List of checkpoint dicts with lat, lon, eta, index
-            
+
         Returns:
             Tuple of (List[CheckpointWeather], List[warnings])
         """
         if not checkpoints:
             return [], []
-        
-        results: List[CheckpointWeather] = []
+
         warnings: List[str] = []
-        beyond_forecast_warned = False
-        
-        for checkpoint in checkpoints:
-            lat = checkpoint["lat"]
-            lon = checkpoint["lon"]
-            eta_str = checkpoint["eta"]
-            index = checkpoint["index"]
-            
+
+        def parse_eta(eta_str: str) -> datetime:
             try:
-                eta = datetime.fromisoformat(eta_str.replace("Z", "+00:00"))
+                eta = datetime.fromisoformat(str(eta_str).replace("Z", "+00:00"))
             except (ValueError, TypeError):
-                eta = datetime.now()
-            
-            # Determine date range for forecast
-            start_date = eta.strftime("%Y-%m-%d")
-            # Request a few extra days to ensure coverage
-            end_date = (eta + timedelta(days=2)).strftime("%Y-%m-%d")
-            
+                eta = datetime.now(dt_timezone.utc)
+            if eta.tzinfo is None:
+                eta = eta.replace(tzinfo=dt_timezone.utc)
+            return eta.astimezone(dt_timezone.utc)
+
+        etas = [parse_eta(c["eta"]) for c in checkpoints]
+
+        # One date range covering every checkpoint (hourly data is in UTC)
+        first_midnight = min(etas).replace(hour=0, minute=0, second=0, microsecond=0)
+        start_date = first_midnight.strftime("%Y-%m-%d")
+        end_date = (max(etas) + timedelta(days=1)).strftime("%Y-%m-%d")
+
+        forecasts = self.fetch_forecast_batch(
+            [(c["lat"], c["lon"]) for c in checkpoints], start_date, end_date
+        )
+
+        def default_weather(eta: datetime) -> WeatherData:
+            return {
+                "wind_mph": 0.0,
+                "rain_in_per_hr": 0.0,
+                "snow_in_per_hr": 0.0,
+                "temperature_f": 70.0,
+                "forecast_time": eta.isoformat(),
+            }
+
+        def safe_get(lst: list, idx: int, default: float) -> float:
             try:
-                forecast_data = self._fetch_forecast(lat, lon, start_date, end_date)
-                hourly = forecast_data.get("hourly", {})
-                weather, is_beyond = self._find_closest_forecast(hourly, eta)
-                
-                if is_beyond and not beyond_forecast_warned:
-                    warnings.append(
-                        f"Some checkpoint ETAs exceed available forecast data. "
-                        f"Weather estimates for late checkpoints are based on the latest available forecast."
-                    )
-                    beyond_forecast_warned = True
-                    
-            except (WeatherError, WeatherServiceUnavailable) as e:
-                logger.warning(f"Weather fetch failed for checkpoint {index}: {e}")
-                # Use default weather on error
+                val = lst[idx]
+                return float(val) if val is not None else default
+            except (IndexError, TypeError, ValueError):
+                return default
+
+        results: List[CheckpointWeather] = []
+        beyond_forecast = False
+        missing_weather = False
+
+        for checkpoint, eta in zip(checkpoints, etas):
+            forecast = forecasts.get((checkpoint["lat"], checkpoint["lon"]))
+            hourly = (forecast or {}).get("hourly", {})
+            times = hourly.get("time", [])
+
+            if not times:
+                missing_weather = True
+                weather = default_weather(eta)
+            else:
+                idx = int(round((eta - first_midnight).total_seconds() / 3600))
+                if idx > len(times) - 1 + 2:
+                    beyond_forecast = True
+                idx = min(max(idx, 0), len(times) - 1)
                 weather = {
-                    "wind_mph": 0.0,
-                    "rain_in_per_hr": 0.0,
-                    "snow_in_per_hr": 0.0,
-                    "temperature_f": 70.0,
-                    "forecast_time": eta.isoformat(),
+                    "wind_mph": round(safe_get(hourly.get("wind_speed_10m", []), idx, 0.0), 1),
+                    "rain_in_per_hr": round(safe_get(hourly.get("rain", []), idx, 0.0), 2),
+                    "snow_in_per_hr": round(safe_get(hourly.get("snowfall", []), idx, 0.0), 2),
+                    "temperature_f": round(safe_get(hourly.get("temperature_2m", []), idx, 70.0), 1),
+                    "forecast_time": times[idx],
                 }
-            
+
             results.append({
-                "checkpoint_index": index,
-                "lat": lat,
-                "lon": lon,
-                "eta": eta_str,
+                "checkpoint_index": checkpoint["index"],
+                "lat": checkpoint["lat"],
+                "lon": checkpoint["lon"],
+                "eta": checkpoint["eta"],
                 "weather": weather,
             })
-        
+
+        if beyond_forecast:
+            warnings.append(
+                "Some checkpoint ETAs exceed available forecast data. "
+                "Weather estimates for late checkpoints are based on the latest available forecast."
+            )
+        if missing_weather:
+            warnings.append(
+                "Weather data was unavailable for some checkpoints; default (calm) conditions were used."
+            )
+
         return results, warnings
-    
+
     def get_weather_batch(
         self,
         locations: List[tuple[float, float]],
