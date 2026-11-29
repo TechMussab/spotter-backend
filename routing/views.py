@@ -18,6 +18,7 @@ from .services.weather_service import get_weather_service, get_corridor_forecast
 from .services.risk_engine import assess_route_checkpoints, compute_corridor_forecast_risks
 from .services.route_scorer import score_route
 from .services.recommender import rank_routes
+from .services.heatmap_service import build_heatmap
 
 logger = logging.getLogger(__name__)
 
@@ -345,40 +346,19 @@ def route_analyze(request):
     # Deduplicate warnings
     unique_warnings = list(dict.fromkeys(global_warnings))
     
-    # Generate corridor forecast matrix (48-hour weather for the recommended route)
+    # Build the heatmap grid with 49 hours of weather/risk data
     # This enables the frontend's time slider to show weather changes without additional API calls
-    corridor_forecast = None
-    recommended_route = next(
-        (r for r in routes if r["id"] == recommendation["recommended_route_id"]),
-        routes[0] if routes else None
-    )
-    
-    if recommended_route and recommended_route.get("checkpoints"):
-        try:
-            # Use the recommended route's checkpoints as corridor sample points
-            corridor_points = [
-                {
-                    "lat": cp["lat"],
-                    "lon": cp["lon"],
-                    "cumulative_miles": cp.get("cumulative_miles", 0),
-                }
-                for cp in recommended_route["checkpoints"]
-            ]
-            
-            corridor_forecast = get_corridor_forecast_matrix(
-                corridor_points=corridor_points,
-                departure_time=departure_datetime,
-                num_hours=49,  # 0-48 inclusive
-            )
-            
-            # Compute risk levels for all corridor forecast points
-            corridor_forecast = compute_corridor_forecast_risks(
-                corridor_forecast,
-                load_weight_lbs,
-            )
-        except Exception as e:
-            logger.warning(f"Failed to generate corridor forecast: {e}")
-            # Corridor forecast is optional - continue without it
+    heatmap = None
+    try:
+        heatmap = build_heatmap(
+            routes=routes,
+            departure_time=departure_datetime,
+            load_weight_lbs=load_weight_lbs,
+        )
+        logger.info(f"Built heatmap with {len(heatmap.get('cells', []))} cells")
+    except Exception as e:
+        logger.warning(f"Failed to build heatmap: {e}")
+        # Heatmap is optional - continue without it
     
     # Build response
     response_data = {
@@ -401,7 +381,7 @@ def route_analyze(request):
         "recommended_route_id": recommendation["recommended_route_id"],
         "recommendation_summary": recommendation["recommendation_summary"],
         "has_safe_route": recommendation["has_safe_route"],
-        "corridor_forecast": corridor_forecast,
+        "heatmap": heatmap,
         "warnings": unique_warnings,
         "generated_at": timezone.now().isoformat(),
     }
