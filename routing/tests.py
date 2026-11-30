@@ -236,6 +236,31 @@ class RiskEngineLoadRuleTests(TestCase):
         self.assertEqual(risk, RiskLevel.SEVERE)
         self.assertTrue(applied)
     
+    def test_load_rules_have_no_gaps_for_fractional_wind(self):
+        """
+        Weather APIs return fractional wind speeds. The band 44 < wind < 45
+        must still follow the 35-44 rule, and 54 < wind < 55 the 45-54 rule.
+        """
+        engine = self.engine
+
+        # 44.5 mph is High on its own; a 50,000 lb load makes it Severe
+        base = engine.classify_wind(44.5).risk_level
+        self.assertEqual(base, RiskLevel.HIGH)
+        risk, applied, _ = engine.apply_load_rules(44.5, 50000, base)
+        self.assertEqual(risk, RiskLevel.SEVERE)
+        self.assertTrue(applied)
+
+        # 54.5 mph is Severe on its own; a 35,000 lb load makes it No Travel
+        base = engine.classify_wind(54.5).risk_level
+        self.assertEqual(base, RiskLevel.SEVERE)
+        risk, applied, _ = engine.apply_load_rules(54.5, 35000, base)
+        self.assertEqual(risk, RiskLevel.NO_TRAVEL)
+        self.assertTrue(applied)
+
+        # Loads at or below the limits are unaffected in the same bands
+        self.assertFalse(engine.apply_load_rules(44.5, 40000, RiskLevel.HIGH)[1])
+        self.assertFalse(engine.apply_load_rules(54.5, 30000, RiskLevel.SEVERE)[1])
+
     def test_no_load_rule_applied_safe_conditions(self):
         """Safe conditions should not trigger load rules."""
         risk, applied, reason = self.engine.apply_load_rules(20, 80000, RiskLevel.LOW)

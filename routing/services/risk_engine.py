@@ -185,8 +185,8 @@ class RiskEngine:
         
         Rules:
         - wind >= 55 mph -> No Travel (any load)
-        - 45 <= wind <= 54 and load > 30000 -> No Travel
-        - 35 <= wind <= 44 and load > 40000 -> Severe (if lower)
+        - 45 <= wind < 55 and load > 30000 -> No Travel
+        - 35 <= wind < 45 and load > 40000 -> Severe (if lower)
         
         Args:
             wind_mph: Wind speed in mph
@@ -207,8 +207,10 @@ class RiskEngine:
                 )
             return (base_risk, False, None)
         
-        # Rule 2: 45 <= wind <= 54 and load > 30000 -> No Travel
-        if 45 <= wind_mph <= 54 and load_weight_lbs > 30000:
+        # Rule 2: 45 <= wind < 55 and load > 30000 -> No Travel
+        # (half-open bands: forecast winds are fractional, so "<= 54" would
+        # leave 54.x mph uncovered)
+        if 45 <= wind_mph < 55 and load_weight_lbs > 30000:
             if base_risk < RiskLevel.NO_TRAVEL:
                 return (
                     RiskLevel.NO_TRAVEL,
@@ -217,8 +219,8 @@ class RiskEngine:
                 )
             return (base_risk, False, None)
         
-        # Rule 3: 35 <= wind <= 44 and load > 40000 -> Severe
-        if 35 <= wind_mph <= 44 and load_weight_lbs > 40000:
+        # Rule 3: 35 <= wind < 45 and load > 40000 -> Severe
+        if 35 <= wind_mph < 45 and load_weight_lbs > 40000:
             if base_risk < RiskLevel.SEVERE:
                 return (
                     RiskLevel.SEVERE,
